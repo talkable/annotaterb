@@ -29,6 +29,7 @@ module AnnotateRb
 
             cols = cols.sort_by(&:name) if @options[:sort]
             cols = classified_sort(cols, @options[:grouped_polymorphic]) if @options[:classified_sort]
+            cols = cols.map { |col| enhance_column(col) }
 
             cols
           end
@@ -245,6 +246,49 @@ module AnnotateRb
         end
 
         @options.get_state(cache_key)
+      end
+
+      private
+
+      def enhance_column(column)
+        case connection.adapter_name
+        when "PostgreSQL"
+          return enhance_postgresql_enum_column(column.dup) if column.type == :enum
+        when "Trilogy"
+          return enhance_mysql_virtual_column(column.dup) if column.virtual?
+          return enhance_mysql_enum_column(column.dup) if column.sql_type.match?(/\Aenum\b/)
+        end
+
+        column
+      end
+
+      def enhance_mysql_virtual_column(column)
+        generation_expression = connection.query_value(<<~SQL.squish, "SCHEMA").gsub("\\'", "'").inspect
+          SELECT generation_expression FROM information_schema.columns
+          WHERE table_schema = database()
+            AND table_name = '#{table_name}'
+            AND column_name = '#{column.name}'
+        SQL
+
+        column.define_singleton_method(:default_function) { generation_expression }
+        column
+      end
+
+      def enhance_mysql_enum_column(column)
+        enum_values = [column.sql_type[/\(([^()]*)\)/, 1].tr("'", '"')]
+
+        column.define_singleton_method(:type) { :enum }
+        column.define_singleton_method(:limit) { enum_values }
+        column
+      end
+
+      def enhance_postgresql_enum_column(column)
+        enum_values = connection
+          .select_values("SELECT unnest(enum_range(NULL::#{column.sql_type}))::text")
+          .map(&:inspect)
+
+        column.define_singleton_method(:limit) { enum_values }
+        column
       end
     end
   end
